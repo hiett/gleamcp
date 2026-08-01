@@ -6,6 +6,7 @@
 
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -13,6 +14,7 @@ import gleam/string
 import gleamcp
 import gleamcp/args
 import gleamcp/content
+import gleamcp/context
 import gleamcp/jsonrpc
 import gleamcp/prompt
 import gleamcp/resource
@@ -34,9 +36,30 @@ fn req(method: String, extra: String) -> String {
   <> "}}"
 }
 
-/// A request body whose params carry no `_meta` at all.
+/// A request body whose params carry no `_meta` at all — which is what a
+/// legacy client, having agreed its version during `initialize`, sends.
 fn req_no_meta(method: String) -> String {
-  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" <> method <> "\",\"params\":{}}"
+  legacy_req(method, "")
+}
+
+/// A legacy request body: no `_meta`, and `params` given as a complete
+/// list of JSON fields (no trailing comma).
+fn legacy_req(method: String, params: String) -> String {
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\""
+  <> method
+  <> "\",\"params\":{"
+  <> params
+  <> "}}"
+}
+
+/// The legacy opening handshake, asking for `version`.
+fn initialize_req(version: String) -> String {
+  legacy_req(
+    "initialize",
+    "\"protocolVersion\":\""
+      <> version
+      <> "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}",
+  )
 }
 
 /// A request body carrying an arbitrary protocol version in `_meta`.
@@ -116,6 +139,32 @@ fn ttl_of(response: json.Json) -> Int {
 
 fn scope_of(response: json.Json) -> String {
   decode_response(response, decode.at(["result", "cacheScope"], decode.string))
+}
+
+/// resultType of the result, or "absent" when the field is absent.
+fn result_type_or_absent(response: json.Json) -> String {
+  decode_response(
+    response,
+    decode.at(["result"], {
+      use value <- decode.optional_field("resultType", "absent", decode.string)
+      decode.success(value)
+    }),
+  )
+}
+
+/// Whether the result carries a `_meta` object at all.
+fn has_result_meta(response: json.Json) -> Bool {
+  decode_response(
+    response,
+    decode.at(["result"], {
+      use present <- decode.optional_field(
+        "_meta",
+        False,
+        decode.dynamic |> decode.map(fn(_) { True }),
+      )
+      decode.success(present)
+    }),
+  )
 }
 
 /// ttlMs of the result, or -1 when the field is absent.
@@ -199,6 +248,11 @@ fn full_server() -> gleamcp.Server(Nil) {
       Ok(prompt.result([prompt.user(content.text("review " <> file))]))
     },
   )
+}
+
+/// The same server, refusing clients that open with `initialize`.
+fn modern_only_server() -> gleamcp.Server(Nil) {
+  full_server() |> gleamcp.modern_only
 }
 
 // --- server/discover -------------------------------------------------------
@@ -370,15 +424,20 @@ pub fn capabilities_no_extensions_without_tasks_test() {
 }
 
 // --- Version negotiation ---------------------------------------------------
+//
+// A request with no `_meta` protocol version is a legacy request, which a
+// dual-era server serves rather than rejects; the checks below therefore
+// run against a `modern_only` server, which refuses that whole era.
 
 pub fn version_missing_meta_test() {
-  assert request_error(full_server(), req_no_meta("tools/list")) == -32_022
+  assert request_error(modern_only_server(), req_no_meta("tools/list"))
+    == -32_022
 }
 
 pub fn version_meta_without_version_test() {
   let body =
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
-  assert request_error(full_server(), body) == -32_022
+  assert request_error(modern_only_server(), body) == -32_022
 }
 
 pub fn version_2025_06_18_rejected_test() {
@@ -422,7 +481,7 @@ pub fn version_error_data_requested_echoed_test() {
 
 pub fn version_error_data_requested_null_when_missing_test() {
   let response =
-    request_error_response(full_server(), req_no_meta("tools/list"))
+    request_error_response(modern_only_server(), req_no_meta("tools/list"))
   let requested =
     decode_response(
       response,
@@ -443,21 +502,300 @@ pub fn version_correct_succeeds_test() {
 }
 
 pub fn version_check_tools_call_test() {
-  assert request_error(full_server(), req_no_meta("tools/call")) == -32_022
+  assert request_error(modern_only_server(), req_no_meta("tools/call"))
+    == -32_022
 }
 
 pub fn version_check_resources_list_test() {
-  assert request_error(full_server(), req_no_meta("resources/list")) == -32_022
+  assert request_error(modern_only_server(), req_no_meta("resources/list"))
+    == -32_022
 }
 
 pub fn version_check_prompts_list_test() {
-  assert request_error(full_server(), req_no_meta("prompts/list")) == -32_022
+  assert request_error(modern_only_server(), req_no_meta("prompts/list"))
+    == -32_022
 }
 
 pub fn version_check_tasks_get_test() {
   // The version check runs before dispatch, so even without a task manager
   // an unversioned tasks/get is -32022, not -32601.
-  assert request_error(full_server(), req_no_meta("tasks/get")) == -32_022
+  assert request_error(modern_only_server(), req_no_meta("tasks/get"))
+    == -32_022
+}
+
+// --- Legacy clients (dual-era) ---------------------------------------------
+//
+// Every client shipping today still opens with `initialize` and sends no
+// per-request `_meta`. A server is dual-era by default: the absence of a
+// `_meta` protocol version alone identifies the era, exactly as the spec's
+// compatibility matrix requires of a "Legacy client / Dual-era server".
+
+fn negotiated_version(response: json.Json) -> String {
+  decode_response(
+    response,
+    decode.at(["result", "protocolVersion"], decode.string),
+  )
+}
+
+pub fn legacy_initialize_echoes_requested_version_test() {
+  let response = request(full_server(), initialize_req("2025-06-18"))
+  assert negotiated_version(response) == "2025-06-18"
+}
+
+pub fn legacy_initialize_echoes_every_served_version_test() {
+  list.each(gleamcp.legacy_versions, fn(version) {
+    let response = request(full_server(), initialize_req(version))
+    assert negotiated_version(response) == version
+  })
+}
+
+pub fn legacy_initialize_offers_newest_for_unknown_version_test() {
+  // Legacy negotiation: a version we do not serve is answered with our
+  // latest, and the client decides whether it can speak it.
+  let response = request(full_server(), initialize_req("1999-01-01"))
+  assert negotiated_version(response) == "2025-11-25"
+}
+
+pub fn legacy_initialize_without_requested_version_test() {
+  let response = request(full_server(), legacy_req("initialize", ""))
+  assert negotiated_version(response) == "2025-11-25"
+}
+
+pub fn legacy_initialize_never_offers_modern_version_test() {
+  // The modern revision has no `initialize`, so offering it back would
+  // send the client somewhere it cannot go.
+  let response = request(full_server(), initialize_req("2026-07-28"))
+  assert negotiated_version(response) != "2026-07-28"
+}
+
+pub fn legacy_initialize_capabilities_test() {
+  let response = request(full_server(), initialize_req("2025-06-18"))
+  assert capability_keys(response) == ["prompts", "resources", "tools"]
+}
+
+pub fn legacy_initialize_omits_extensions_test() {
+  // Extensions are a modern concept, and a legacy client declares none of
+  // its own, so nothing there is negotiable with one.
+  let assert Ok(manager) = task.start()
+  let server = full_server() |> gleamcp.with_tasks(manager)
+  let response = request(server, initialize_req("2025-06-18"))
+  assert !list.contains(capability_keys(response), "extensions")
+}
+
+pub fn legacy_initialize_server_info_test() {
+  let response = request(full_server(), initialize_req("2025-06-18"))
+  let info =
+    decode_response(response, {
+      use name <- decode.subfield(
+        ["result", "serverInfo", "name"],
+        decode.string,
+      )
+      use version <- decode.subfield(
+        ["result", "serverInfo", "version"],
+        decode.string,
+      )
+      decode.success(#(name, version))
+    })
+  assert info == #("test-server", "1.2.3")
+}
+
+pub fn legacy_initialize_instructions_test() {
+  let response = request(full_server(), initialize_req("2025-06-18"))
+  let instructions =
+    decode_response(
+      response,
+      decode.at(["result", "instructions"], decode.string),
+    )
+  assert instructions == "A server for tests."
+}
+
+pub fn legacy_initialize_instructions_absent_when_unset_test() {
+  let response = request(base_server(), initialize_req("2025-06-18"))
+  let instructions =
+    decode_response(
+      response,
+      decode.at(["result"], {
+        use text <- decode.optional_field(
+          "instructions",
+          "absent",
+          decode.string,
+        )
+        decode.success(text)
+      }),
+    )
+  assert instructions == "absent"
+}
+
+pub fn legacy_initialize_result_is_bare_test() {
+  // The legacy InitializeResult carries none of the 2026-07-28 envelope.
+  let response = request(full_server(), initialize_req("2025-06-18"))
+  assert result_type_or_absent(response) == "absent"
+  assert !has_result_meta(response)
+}
+
+pub fn legacy_initialized_notification_accepted_test() {
+  let outcome =
+    gleamcp.handle_message(
+      full_server(),
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+      Nil,
+      fn(_) { Nil },
+    )
+  assert outcome == gleamcp.Accepted
+}
+
+pub fn legacy_ping_is_empty_result_test() {
+  // The legacy keepalive, answered with {}. 2026-07-28 dropped it.
+  let response = request(full_server(), legacy_req("ping", ""))
+  let fields =
+    decode_response(
+      response,
+      decode.at(["result"], decode.dict(decode.string, decode.dynamic)),
+    )
+  assert fields == dict.new()
+}
+
+pub fn legacy_tools_list_test() {
+  let response = request(full_server(), req_no_meta("tools/list"))
+  assert listed_tool_names(response) == ["echo"]
+}
+
+pub fn legacy_tools_call_test() {
+  let response =
+    request(
+      full_server(),
+      legacy_req(
+        "tools/call",
+        "\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}",
+      ),
+    )
+  assert first_text(response, ["result", "content"]) == "echo: hi"
+}
+
+pub fn legacy_resources_read_test() {
+  let response =
+    request(
+      full_server(),
+      legacy_req("resources/read", "\"uri\":\"test://greeting\""),
+    )
+  assert first_text(response, ["result", "contents"]) == "hello"
+}
+
+pub fn legacy_prompts_get_test() {
+  let response =
+    request(full_server(), legacy_req("prompts/get", "\"name\":\"review\""))
+  assert first_message_text(response) == "review nothing"
+}
+
+pub fn legacy_results_omit_modern_envelope_test() {
+  // resultType and the serverInfo `_meta` key arrived with 2026-07-28; a
+  // legacy client is answered with the bare result of its own revision.
+  list.each(["tools/list", "resources/list", "prompts/list"], fn(method) {
+    let response = request(full_server(), req_no_meta(method))
+    assert result_type_or_absent(response) == "absent"
+    assert !has_result_meta(response)
+  })
+}
+
+pub fn legacy_list_results_omit_cache_metadata_test() {
+  let server = full_server() |> gleamcp.list_ttl_ms(30_000)
+  let response = request(server, req_no_meta("tools/list"))
+  assert ttl_or_absent(response) == -1
+  assert scope_or_absent(response) == "absent"
+}
+
+pub fn legacy_task_tool_runs_synchronously_test() {
+  // A legacy client declares no capabilities, so it can never be handed a
+  // task: the handler runs inline and its result comes straight back.
+  let assert Ok(manager) = task.start()
+  let server =
+    base_server()
+    |> gleamcp.with_tasks(manager)
+    |> gleamcp.task_tool(
+      tool.new("reindex"),
+      args.none(),
+      task.Config(ttl_ms: Some(60_000), poll_interval_ms: 10),
+      fn(_args, _ctx, _handle) { tool.text("done") },
+    )
+  let response =
+    request(server, legacy_req("tools/call", "\"name\":\"reindex\""))
+  assert first_text(response, ["result", "content"]) == "done"
+}
+
+pub fn legacy_unknown_method_is_method_not_found_test() {
+  assert request_error(full_server(), req_no_meta("bogus/method")) == -32_601
+}
+
+pub fn legacy_progress_token_still_honoured_test() {
+  // Legacy clients put progressToken in `params._meta` too, so progress
+  // reporting survives the era gap.
+  let server =
+    base_server()
+    |> gleamcp.tool(tool.new("work"), args.none(), fn(_args, ctx) {
+      context.progress(ctx, progress: 1.0, total: None, message: None)
+      tool.text("ok")
+    })
+  let notified = process.new_subject()
+  let assert gleamcp.Reply(_, None) =
+    gleamcp.handle_message(
+      server,
+      legacy_req(
+        "tools/call",
+        "\"name\":\"work\",\"_meta\":{\"progressToken\":\"tok-1\"}",
+      ),
+      Nil,
+      fn(json) { process.send(notified, json) },
+    )
+  let assert Ok(notification) = process.receive(notified, 1000)
+  let token =
+    decode_response(
+      notification,
+      decode.at(["params", "progressToken"], decode.string),
+    )
+  assert token == "tok-1"
+}
+
+// --- modern_only: refusing the legacy era ----------------------------------
+
+pub fn modern_only_rejects_initialize_test() {
+  assert request_error(modern_only_server(), initialize_req("2025-06-18"))
+    == -32_022
+}
+
+pub fn modern_only_error_names_supported_versions_test() {
+  // Legacy clients have no fall-forward mechanism, so the message itself
+  // must name the revisions on offer: it is the only diagnostic a human
+  // gets. "Missing required header" would send them debugging headers.
+  let response =
+    request_error_response(modern_only_server(), initialize_req("2025-06-18"))
+  let message =
+    decode_response(response, decode.at(["error", "message"], decode.string))
+  assert string.contains(message, "2026-07-28")
+}
+
+pub fn modern_only_error_data_supported_test() {
+  let response =
+    request_error_response(modern_only_server(), initialize_req("2025-06-18"))
+  let supported =
+    decode_response(
+      response,
+      decode.at(["error", "data", "supported"], decode.list(decode.string)),
+    )
+  assert supported == ["2026-07-28"]
+}
+
+pub fn modern_only_still_serves_modern_test() {
+  assert_envelope(request(modern_only_server(), req("tools/list", "")))
+}
+
+pub fn modern_only_still_serves_discover_test() {
+  let response = request(modern_only_server(), req("server/discover", ""))
+  let versions =
+    decode_response(
+      response,
+      decode.at(["result", "supportedVersions"], decode.list(decode.string)),
+    )
+  assert versions == ["2026-07-28"]
 }
 
 // --- Result envelope on every success --------------------------------------
@@ -1267,9 +1605,12 @@ pub fn outcome_unknown_method_code_test() {
 
 pub fn outcome_version_error_code_test() {
   let assert gleamcp.Reply(_, Some(-32_022)) =
-    gleamcp.handle_message(full_server(), req_no_meta("tools/list"), Nil, fn(_) {
-      Nil
-    })
+    gleamcp.handle_message(
+      modern_only_server(),
+      req_no_meta("tools/list"),
+      Nil,
+      fn(_) { Nil },
+    )
 }
 
 pub fn outcome_success_has_no_code_test() {

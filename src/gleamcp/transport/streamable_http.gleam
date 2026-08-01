@@ -4,6 +4,12 @@
 //// `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers against the
 //// request body.
 ////
+//// The endpoint is dual-era. A request whose body declares no protocol
+//// version comes from a client that opens with the legacy `initialize`
+//// handshake, which predates these headers; it is passed through to the
+//// server unvalidated and answered under legacy semantics. See
+//// `gleamcp.legacy_versions`, and `gleamcp.modern_only` to refuse them.
+////
 //// Built on `gleam/http` alone: `handle` turns a `Request(String)` into a
 //// `Response(String)`, so any web server that can read a body into a
 //// string can serve it. A mist adapter looks like this — read the body,
@@ -130,6 +136,12 @@ pub fn handle_with(
 type Rejection =
   #(Int, Option(jsonrpc.Id), jsonrpc.RpcError)
 
+/// A message the server answered, and the era it came from — which decides
+/// how the outcome maps onto an HTTP status.
+type Handled {
+  Handled(outcome: gleamcp.Outcome, legacy: Bool)
+}
+
 fn handle_post(
   server: Server(ctx),
   req: Request(String),
@@ -139,7 +151,7 @@ fn handle_post(
     Error(denied) -> unauthorized(denied)
     Ok(data) ->
       case post_outcome(server, req, data) {
-        Ok(outcome) -> respond(outcome)
+        Ok(handled) -> respond(handled)
         Error(#(status, id, error)) -> error_response(status, id, error)
       }
   }
@@ -158,7 +170,7 @@ fn post_outcome(
   server: Server(ctx),
   req: Request(String),
   data: ctx,
-) -> Result(gleamcp.Outcome, Rejection) {
+) -> Result(Handled, Rejection) {
   use message <- result.try(
     jsonrpc.decode_message(req.body)
     |> result.map_error(fn(error) { #(400, None, error) }),
@@ -169,7 +181,20 @@ fn post_outcome(
       validate_headers(req, message)
       |> result.map_error(fn(error) { #(400, Some(id), error) })
   })
-  Ok(gleamcp.handle(server, message, data, drop_notification))
+  Ok(Handled(
+    outcome: gleamcp.handle(server, message, data, drop_notification),
+    legacy: is_legacy(message),
+  ))
+}
+
+/// Whether a message came from a legacy client: a request whose body
+/// declares no protocol version. The same test the server itself applies.
+fn is_legacy(message: jsonrpc.Message) -> Bool {
+  case message {
+    jsonrpc.Notification(_, _) -> False
+    jsonrpc.Request(_, _, params) ->
+      context.meta_from_params(params).protocol_version == None
+  }
 }
 
 // Progress notifications need an SSE response stream; not opened yet.
@@ -177,26 +202,27 @@ fn drop_notification(_json: Json) -> Nil {
   Nil
 }
 
-fn respond(outcome: gleamcp.Outcome) -> Response(String) {
-  case outcome {
+fn respond(handled: Handled) -> Response(String) {
+  case handled.outcome {
     gleamcp.Accepted -> response.new(202)
     gleamcp.Reply(json, error_code) ->
-      response.new(status_for(error_code))
+      response.new(status_for(error_code, handled.legacy))
       |> response.set_header("content-type", "application/json")
       |> response.set_body(json.to_string(json))
   }
 }
 
-fn status_for(error_code: Option(Int)) -> Int {
+fn status_for(error_code: Option(Int), legacy: Bool) -> Int {
   case error_code {
     None -> 200
     Some(code) ->
-      case code {
-        // 404 by specification: distinguishes modern servers from
-        // legacy HTTP+SSE deployments.
-        -32_601 -> 404
-        -32_700 | -32_600 | -32_020 | -32_021 | -32_022 -> 400
-        _ -> 200
+      case code, legacy {
+        // 404 by specification: distinguishes modern servers from legacy
+        // HTTP+SSE deployments. That signal means nothing to a legacy
+        // client, which reads 404 as a session that no longer exists.
+        -32_601, False -> 404
+        -32_700, _ | -32_600, _ | -32_020, _ | -32_021, _ | -32_022, _ -> 400
+        _, _ -> 200
       }
   }
 }
@@ -223,32 +249,58 @@ fn validate_headers(
     jsonrpc.Notification(_, _) -> Ok(Nil)
     jsonrpc.Request(_, method, params) -> {
       let meta = context.meta_from_params(params)
-      use Nil <- result.try(validate_protocol_version(
-        req,
-        meta.protocol_version,
-      ))
-      use Nil <- result.try(validate_exact(
-        req,
-        "mcp-method",
-        method,
-        "Mcp-Method",
-      ))
-      validate_name(req, method, params)
+      case meta.protocol_version {
+        // A body declaring no protocol version is a legacy request, from a
+        // client that predates these headers and cannot send them.
+        None -> allow_legacy(req)
+        Some(body_version) -> {
+          use Nil <- result.try(validate_protocol_version(req, body_version))
+          use Nil <- result.try(validate_exact(
+            req,
+            "mcp-method",
+            method,
+            "Mcp-Method",
+          ))
+          validate_name(req, method, params)
+        }
+      }
     }
+  }
+}
+
+/// Let a request whose body declares no protocol version through to the
+/// server, which answers it under legacy semantics — unless the caller
+/// announced a modern version in the header, in which case it is a modern
+/// client with a malformed body, and saying so beats serving it as legacy.
+fn allow_legacy(req: Request(a)) -> Result(Nil, jsonrpc.RpcError) {
+  case request.get_header(req, "mcp-protocol-version") {
+    // No header: an opening `initialize`, before any version is agreed.
+    Error(Nil) -> Ok(Nil)
+    // Legacy revisions require the header on every request after that.
+    Ok(header) ->
+      case gleamcp.is_legacy_version(header) {
+        True -> Ok(Nil)
+        False ->
+          Error(jsonrpc.header_mismatch(
+            "MCP-Protocol-Version header '"
+            <> header
+            <> "' does not match the request body",
+          ))
+      }
   }
 }
 
 fn validate_protocol_version(
   req: Request(a),
-  body_version: Option(String),
+  body_version: String,
 ) -> Result(Nil, jsonrpc.RpcError) {
-  case request.get_header(req, "mcp-protocol-version"), body_version {
-    Error(Nil), _ ->
+  case request.get_header(req, "mcp-protocol-version") {
+    Error(Nil) ->
       Error(jsonrpc.header_mismatch(
         "Missing required MCP-Protocol-Version header",
       ))
-    Ok(header), Some(body) if header == body -> Ok(Nil)
-    Ok(header), _ ->
+    Ok(header) if header == body_version -> Ok(Nil)
+    Ok(header) ->
       Error(jsonrpc.header_mismatch(
         "MCP-Protocol-Version header '"
         <> header

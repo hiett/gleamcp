@@ -9,6 +9,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/json.{type Json}
 import gleam/option.{type Option, None, Some}
+import gleam/string
 
 /// A JSON-RPC request ID. The spec allows strings and integers.
 pub type Id {
@@ -96,6 +97,26 @@ pub fn unsupported_protocol_version(
     Some(
       json.object([
         #("requested", requested_json),
+        #("supported", json.array(supported, json.string)),
+      ]),
+    ),
+  )
+}
+
+/// The error a server that refuses legacy clients returns to an
+/// `initialize` request. The supported revisions go in the message itself,
+/// not only in `data`: a legacy client has no fall-forward mechanism, so
+/// this text may be the only diagnostic a human ever sees.
+pub fn legacy_not_supported(supported: List(String)) -> RpcError {
+  RpcError(
+    unsupported_protocol_version_code,
+    "This server implements MCP "
+      <> string.join(supported, ", ")
+      <> ", which replaced the initialize handshake with per-request "
+      <> "metadata. Connect with a client that speaks it.",
+    Some(
+      json.object([
+        #("requested", json.null()),
         #("supported", json.array(supported, json.string)),
       ]),
     ),

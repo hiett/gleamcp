@@ -26,6 +26,11 @@
 //// `gleamcp/transport/streamable_http` or a subprocess with
 //// `gleamcp/transport/stdio`. The protocol is stateless: each request
 //// carries its version and client capabilities in `_meta`.
+////
+//// Servers are dual-era. Clients that open with the older `initialize`
+//// handshake — which is still all of them — are answered under the
+//// revision they negotiate there, on the same endpoint or process; see
+//// `legacy_versions`, and `modern_only` to refuse them.
 
 import gleam/bool
 import gleam/dict.{type Dict}
@@ -47,8 +52,42 @@ import gleamcp/tool
 /// The protocol revision this toolkit implements.
 pub const protocol_version = "2026-07-28"
 
-/// All protocol revisions this toolkit can serve.
+/// All modern protocol revisions this toolkit can serve.
 pub const supported_versions = ["2026-07-28"]
+
+/// The revision offered to a legacy client asking for one this toolkit
+/// does not serve.
+const newest_legacy_version = "2025-11-25"
+
+/// The initialization-based revisions this toolkit answers an `initialize`
+/// handshake for, newest first. Every client shipping today still opens
+/// that way, so servers are dual-era by default: a request declaring no
+/// `io.modelcontextprotocol/protocolVersion` in its `_meta` is served under
+/// legacy semantics. `modern_only` turns that off.
+///
+/// The wire shapes gleamcp emits — tools, resources, prompts, content
+/// blocks — are common to all of these revisions, so a legacy client is
+/// answered with the one it asked for; a client asking for anything else
+/// is offered `newest_legacy_version`, as legacy negotiation requires.
+pub const legacy_versions = [
+  newest_legacy_version, "2025-06-18", "2025-03-26", "2024-11-05",
+]
+
+/// Whether `version` names one of the initialization-based revisions this
+/// toolkit serves. Transports use it to tell a legacy request apart from a
+/// modern one whose body is malformed.
+pub fn is_legacy_version(version: String) -> Bool {
+  list.contains(legacy_versions, version)
+}
+
+/// Which era of the protocol a request belongs to. Modern requests declare
+/// their version, identity, and capabilities in `_meta`; legacy requests,
+/// from clients that opened with `initialize`, declare nothing per request
+/// and expect results without the 2026-07-28 envelope fields.
+type Era {
+  Modern
+  Legacy
+}
 
 /// Cache scope for list results, mirroring HTTP `Cache-Control` semantics.
 /// `Private` (the default) confines caches to one authorization context.
@@ -106,6 +145,7 @@ pub opaque type Server(ctx) {
     tasks: Option(task.Manager),
     list_ttl_ms: Int,
     cache_scope: CacheScope,
+    serve_legacy: Bool,
   )
 }
 
@@ -121,7 +161,20 @@ pub fn new(name: String, version: String) -> Server(ctx) {
     tasks: None,
     list_ttl_ms: 0,
     cache_scope: Private,
+    serve_legacy: True,
   )
+}
+
+/// Refuse clients that open with the legacy `initialize` handshake.
+/// `initialize` is answered with an `UnsupportedProtocolVersionError`
+/// naming the revisions this server does speak, and so is any other
+/// request that declares no protocol version in its `_meta`.
+///
+/// Servers are dual-era by default, because every client shipping today
+/// still opens with `initialize`: refusing them means nothing can connect.
+/// Turn it off once your clients have caught up.
+pub fn modern_only(server: Server(ctx)) -> Server(ctx) {
+  Server(..server, serve_legacy: False)
 }
 
 /// Natural-language guidance for clients, e.g. for inclusion in a system
@@ -294,29 +347,119 @@ fn handle_request(
   use <- bool.lazy_guard(method == "server/discover", fn() {
     reply_ok(id, discover_result(server))
   })
-  use version <- require(negotiate_version(meta.protocol_version), id)
-  let ctx =
-    Context(
-      data:,
-      protocol_version: version,
-      client_info: meta.client_info,
-      capabilities: meta.capabilities,
-      progress_token: meta.progress_token,
-      notify:,
-    )
-  dispatch(server, id, method, params, ctx)
+  case meta.protocol_version, server.serve_legacy {
+    // A request declaring no protocol version comes from a legacy client:
+    // it agreed one once, during `initialize`, and repeats nothing after.
+    None, True -> legacy_request(server, id, method, params, data, notify, meta)
+    None, False ->
+      reply_error(id, jsonrpc.legacy_not_supported(supported_versions))
+    Some(requested), _ -> {
+      use version <- require(negotiate_version(requested), id)
+      let ctx =
+        Context(
+          data:,
+          protocol_version: version,
+          client_info: meta.client_info,
+          capabilities: meta.capabilities,
+          progress_token: meta.progress_token,
+          notify:,
+        )
+      dispatch(server, id, method, params, ctx, Modern)
+    }
+  }
 }
 
-fn negotiate_version(requested: Option(String)) -> Result(String, RpcError) {
-  let supported = fn(version) { list.contains(supported_versions, version) }
-  case option.map(requested, supported) {
-    Some(True) -> {
-      let assert Some(version) = requested
-      Ok(version)
-    }
-    _ ->
-      Error(jsonrpc.unsupported_protocol_version(requested, supported_versions))
+fn negotiate_version(requested: String) -> Result(String, RpcError) {
+  case list.contains(supported_versions, requested) {
+    True -> Ok(requested)
+    False ->
+      Error(jsonrpc.unsupported_protocol_version(
+        Some(requested),
+        supported_versions,
+      ))
   }
+}
+
+// --- Legacy (initialization-based) clients ---------------------------------
+
+/// Serve a request from a client that opened with `initialize`. Nothing
+/// here can be read from `_meta` beyond a progress token: legacy clients
+/// send neither their version nor their capabilities per request.
+fn legacy_request(
+  server: Server(ctx),
+  id: jsonrpc.Id,
+  method: String,
+  params: Dynamic,
+  data: ctx,
+  notify: fn(Json) -> Nil,
+  meta: context.RequestMeta,
+) -> Outcome {
+  case method {
+    "initialize" -> reply_ok(id, initialize_result(server, params))
+    // A legacy keepalive, with an empty result. 2026-07-28 dropped it.
+    "ping" -> reply_ok(id, json.object([]))
+    _ -> {
+      let ctx =
+        Context(
+          data:,
+          // Legacy clients name their revision once, at `initialize`; a
+          // stateless server cannot recall which one this was, so handlers
+          // see the newest it could have been.
+          protocol_version: newest_legacy_version,
+          client_info: meta.client_info,
+          // Absent per-request capabilities means no extensions, so task
+          // tools correctly run synchronously for legacy callers.
+          capabilities: meta.capabilities,
+          progress_token: meta.progress_token,
+          notify:,
+        )
+      dispatch(server, id, method, params, ctx, Legacy)
+    }
+  }
+}
+
+/// The legacy `InitializeResult`: the negotiated revision, capabilities,
+/// and server identity, all of which a modern client instead receives from
+/// `server/discover` and each result's `_meta`.
+fn initialize_result(server: Server(ctx), params: Dynamic) -> Json {
+  let decoder = {
+    use requested <- decode.optional_field(
+      "protocolVersion",
+      None,
+      decode.optional(decode.string),
+    )
+    decode.success(requested)
+  }
+  let requested = decode.run(params, decoder) |> result.unwrap(None)
+  // Legacy negotiation: echo the requested revision when it is one we
+  // serve, otherwise answer with our newest and let the client decide.
+  let version = case requested {
+    Some(version) ->
+      case is_legacy_version(version) {
+        True -> version
+        False -> newest_legacy_version
+      }
+    None -> newest_legacy_version
+  }
+  json.object(
+    list.flatten([
+      [
+        #("protocolVersion", json.string(version)),
+        #("capabilities", json.object(core_capabilities(server))),
+        #(
+          "serverInfo",
+          json.object([
+            #("name", json.string(server.info.name)),
+            #("version", json.string(server.info.version)),
+          ]),
+        ),
+      ],
+      case server.instructions {
+        Some(text) -> [#("instructions", json.string(text))]
+        None -> []
+      },
+    ]),
+  )
 }
 
 fn dispatch(
@@ -325,18 +468,19 @@ fn dispatch(
   method: String,
   params: Dynamic,
   ctx: Context(ctx),
+  era: Era,
 ) -> Outcome {
   case method {
-    "tools/list" -> tools_list(server, id)
-    "tools/call" -> tools_call(server, id, params, ctx)
-    "resources/list" -> resources_list(server, id)
-    "resources/templates/list" -> templates_list(server, id)
-    "resources/read" -> resources_read(server, id, params, ctx)
-    "prompts/list" -> prompts_list(server, id)
-    "prompts/get" -> prompts_get(server, id, params, ctx)
-    "tasks/get" -> tasks_get(server, id, params)
-    "tasks/cancel" -> tasks_cancel(server, id, params)
-    "tasks/update" -> tasks_update(server, id, params)
+    "tools/list" -> tools_list(server, id, era)
+    "tools/call" -> tools_call(server, id, params, ctx, era)
+    "resources/list" -> resources_list(server, id, era)
+    "resources/templates/list" -> templates_list(server, id, era)
+    "resources/read" -> resources_read(server, id, params, ctx, era)
+    "prompts/list" -> prompts_list(server, id, era)
+    "prompts/get" -> prompts_get(server, id, params, ctx, era)
+    "tasks/get" -> tasks_get(server, id, params, era)
+    "tasks/cancel" -> tasks_cancel(server, id, params, era)
+    "tasks/update" -> tasks_update(server, id, params, era)
     _ -> reply_error(id, jsonrpc.method_not_found(method))
   }
 }
@@ -364,13 +508,24 @@ fn decode_params(
 
 // --- Discovery -------------------------------------------------------------
 
-fn capabilities_json(server: Server(ctx)) -> Json {
+/// The capabilities both eras share. Legacy clients get only these: MCP
+/// extensions are a modern concept, and a legacy caller declares none of
+/// its own, so nothing here is negotiable with one.
+fn core_capabilities(server: Server(ctx)) -> List(#(String, Json)) {
   let entry = fn(present, name) {
     case present {
       True -> [#(name, json.object([]))]
       False -> []
     }
   }
+  list.flatten([
+    entry(server.tools != [], "tools"),
+    entry(server.resources != [] || server.templates != [], "resources"),
+    entry(server.prompts != [], "prompts"),
+  ])
+}
+
+fn capabilities_json(server: Server(ctx)) -> Json {
   let extensions = case server.tasks {
     Some(_) -> [
       #(
@@ -380,14 +535,7 @@ fn capabilities_json(server: Server(ctx)) -> Json {
     ]
     None -> []
   }
-  json.object(
-    list.flatten([
-      entry(server.tools != [], "tools"),
-      entry(server.resources != [] || server.templates != [], "resources"),
-      entry(server.prompts != [], "prompts"),
-      extensions,
-    ]),
-  )
+  json.object(list.flatten([core_capabilities(server), extensions]))
 }
 
 fn discover_result(server: Server(ctx)) -> Json {
@@ -403,12 +551,14 @@ fn discover_result(server: Server(ctx)) -> Json {
         None -> []
       },
     ]),
+    // server/discover exists only in the modern revision.
+    Modern,
   )
 }
 
 // --- Tools -----------------------------------------------------------------
 
-fn tools_list(server: Server(ctx), id: jsonrpc.Id) -> Outcome {
+fn tools_list(server: Server(ctx), id: jsonrpc.Id, era: Era) -> Outcome {
   let tools =
     list.map(server.tools, fn(registered) {
       case registered {
@@ -418,7 +568,7 @@ fn tools_list(server: Server(ctx), id: jsonrpc.Id) -> Outcome {
     })
   reply_ok(
     id,
-    cacheable_result(server, [#("tools", json.array(tools, tool.encode))]),
+    cacheable_result(server, [#("tools", json.array(tools, tool.encode))], era),
   )
 }
 
@@ -427,6 +577,7 @@ fn tools_call(
   id: jsonrpc.Id,
   params: Dynamic,
   ctx: Context(ctx),
+  era: Era,
 ) -> Outcome {
   let decoder = {
     use name <- decode.field("name", decode.string)
@@ -447,10 +598,14 @@ fn tools_call(
     SyncTool(_, handler) ->
       reply_ok(
         id,
-        complete_result(server, tool.result_fields(handler(arguments, ctx))),
+        complete_result(
+          server,
+          tool.result_fields(handler(arguments, ctx)),
+          era,
+        ),
       )
     TaskTool(_, config, handler) ->
-      run_task_tool(server, id, config, handler, arguments, ctx)
+      run_task_tool(server, id, config, handler, arguments, ctx, era)
   }
 }
 
@@ -474,6 +629,7 @@ fn run_task_tool(
   handler: ErasedTaskHandler(ctx),
   arguments: Dynamic,
   ctx: Context(ctx),
+  era: Era,
 ) -> Outcome {
   case server.tasks, context.supports_tasks(ctx.capabilities) {
     Some(manager), True -> {
@@ -481,16 +637,17 @@ fn run_task_tool(
         task.spawn(manager, config, fn(handle) {
           handler(arguments, ctx, handle)
         })
-      reply_ok(id, task_result(server, snapshot, result_type: "task"))
+      reply_ok(id, task_result(server, snapshot, result_type: "task", era: era))
     }
     // The spec forbids returning a task to a client that did not declare
-    // support: run synchronously instead.
+    // support: run synchronously instead. Legacy clients never declare it.
     _, _ ->
       reply_ok(
         id,
         complete_result(
           server,
           tool.result_fields(handler(arguments, ctx, task.detached())),
+          era,
         ),
       )
   }
@@ -498,25 +655,31 @@ fn run_task_tool(
 
 // --- Resources -------------------------------------------------------------
 
-fn resources_list(server: Server(ctx), id: jsonrpc.Id) -> Outcome {
+fn resources_list(server: Server(ctx), id: jsonrpc.Id, era: Era) -> Outcome {
   let resources = list.map(server.resources, fn(r) { r.resource })
   reply_ok(
     id,
-    cacheable_result(server, [
-      #("resources", json.array(resources, resource.encode)),
-    ]),
+    cacheable_result(
+      server,
+      [#("resources", json.array(resources, resource.encode))],
+      era,
+    ),
   )
 }
 
-fn templates_list(server: Server(ctx), id: jsonrpc.Id) -> Outcome {
+fn templates_list(server: Server(ctx), id: jsonrpc.Id, era: Era) -> Outcome {
   reply_ok(
     id,
-    cacheable_result(server, [
-      #(
-        "resourceTemplates",
-        json.array(server.templates, resource.encode_template),
-      ),
-    ]),
+    cacheable_result(
+      server,
+      [
+        #(
+          "resourceTemplates",
+          json.array(server.templates, resource.encode_template),
+        ),
+      ],
+      era,
+    ),
   )
 }
 
@@ -525,6 +688,7 @@ fn resources_read(
   id: jsonrpc.Id,
   params: Dynamic,
   ctx: Context(ctx),
+  era: Era,
 ) -> Outcome {
   let decoder = {
     use uri <- decode.field("uri", decode.string)
@@ -545,19 +709,25 @@ fn resources_read(
   use contents <- require(read(ctx), id)
   reply_ok(
     id,
-    cacheable_result(server, [
-      #("contents", json.array(contents, resource.encode_contents)),
-    ]),
+    cacheable_result(
+      server,
+      [#("contents", json.array(contents, resource.encode_contents))],
+      era,
+    ),
   )
 }
 
 // --- Prompts ---------------------------------------------------------------
 
-fn prompts_list(server: Server(ctx), id: jsonrpc.Id) -> Outcome {
+fn prompts_list(server: Server(ctx), id: jsonrpc.Id, era: Era) -> Outcome {
   let prompts = list.map(server.prompts, fn(p) { p.prompt })
   reply_ok(
     id,
-    cacheable_result(server, [#("prompts", json.array(prompts, prompt.encode))]),
+    cacheable_result(
+      server,
+      [#("prompts", json.array(prompts, prompt.encode))],
+      era,
+    ),
   )
 }
 
@@ -566,6 +736,7 @@ fn prompts_get(
   id: jsonrpc.Id,
   params: Dynamic,
   ctx: Context(ctx),
+  era: Era,
 ) -> Outcome {
   let decoder = {
     use name <- decode.field("name", decode.string)
@@ -586,7 +757,10 @@ fn prompts_get(
     id,
   )
   use prompt_result <- require(get(arguments, ctx), id)
-  reply_ok(id, complete_result(server, prompt.result_fields(prompt_result)))
+  reply_ok(
+    id,
+    complete_result(server, prompt.result_fields(prompt_result), era),
+  )
 }
 
 // --- Tasks -----------------------------------------------------------------
@@ -599,7 +773,12 @@ fn task_id_params(params: Dynamic) -> Result(String, RpcError) {
   decode_params(params, decoder, "A taskId is required")
 }
 
-fn tasks_get(server: Server(ctx), id: jsonrpc.Id, params: Dynamic) -> Outcome {
+fn tasks_get(
+  server: Server(ctx),
+  id: jsonrpc.Id,
+  params: Dynamic,
+  era: Era,
+) -> Outcome {
   use manager <- require_tasks(server, id)
   use task_id <- require(task_id_params(params), id)
   use snapshot <- require(
@@ -609,13 +788,14 @@ fn tasks_get(server: Server(ctx), id: jsonrpc.Id, params: Dynamic) -> Outcome {
       )),
     id,
   )
-  reply_ok(id, task_result(server, snapshot, result_type: "complete"))
+  reply_ok(id, task_result(server, snapshot, result_type: "complete", era: era))
 }
 
 fn tasks_cancel(
   server: Server(ctx),
   id: jsonrpc.Id,
   params: Dynamic,
+  era: Era,
 ) -> Outcome {
   use manager <- require_tasks(server, id)
   use task_id <- require(task_id_params(params), id)
@@ -626,13 +806,14 @@ fn tasks_cancel(
       )),
     id,
   )
-  reply_ok(id, complete_result(server, []))
+  reply_ok(id, complete_result(server, [], era))
 }
 
 fn tasks_update(
   server: Server(ctx),
   id: jsonrpc.Id,
   params: Dynamic,
+  era: Era,
 ) -> Outcome {
   use manager <- require_tasks(server, id)
   let decoder = {
@@ -658,7 +839,7 @@ fn tasks_update(
       )),
     id,
   )
-  reply_ok(id, complete_result(server, []))
+  reply_ok(id, complete_result(server, [], era))
 }
 
 fn require_tasks(
@@ -676,6 +857,7 @@ fn task_result(
   server: Server(ctx),
   snapshot: task.Snapshot,
   result_type result_type: String,
+  era era: Era,
 ) -> Json {
   let status = case snapshot.status {
     task.Working -> "working"
@@ -714,6 +896,7 @@ fn task_result(
           server,
           tool.result_fields(result),
           "complete",
+          era,
         )),
       ),
     ]
@@ -724,6 +907,7 @@ fn task_result(
     server,
     list.flatten([base, status_message, input_requests, payload]),
     result_type,
+    era,
   ))
 }
 
@@ -744,35 +928,46 @@ fn envelope_fields(
   server: Server(ctx),
   fields: List(#(String, Json)),
   result_type: String,
+  era: Era,
 ) -> List(#(String, Json)) {
-  list.flatten([
-    fields,
-    [#("resultType", json.string(result_type)), server_info_meta(server)],
-  ])
+  case era {
+    // `resultType` and the serverInfo `_meta` key arrived with 2026-07-28;
+    // a legacy client is answered with the bare result of its revision.
+    Legacy -> fields
+    Modern ->
+      list.flatten([
+        fields,
+        [#("resultType", json.string(result_type)), server_info_meta(server)],
+      ])
+  }
 }
 
-fn complete_result(server: Server(ctx), fields: List(#(String, Json))) -> Json {
-  json.object(envelope_fields(server, fields, "complete"))
+fn complete_result(
+  server: Server(ctx),
+  fields: List(#(String, Json)),
+  era: Era,
+) -> Json {
+  json.object(envelope_fields(server, fields, "complete", era))
 }
 
 fn cacheable_result(
   server: Server(ctx),
   fields: List(#(String, Json)),
+  era: Era,
 ) -> Json {
   let scope = case server.cache_scope {
     Public -> "public"
     Private -> "private"
   }
-  complete_result(
-    server,
-    list.flatten([
-      fields,
-      [
-        #("ttlMs", json.int(server.list_ttl_ms)),
-        #("cacheScope", json.string(scope)),
-      ],
-    ]),
-  )
+  // Cache metadata is a modern result field; legacy list results carry none.
+  let cache_fields = case era {
+    Legacy -> []
+    Modern -> [
+      #("ttlMs", json.int(server.list_ttl_ms)),
+      #("cacheScope", json.string(scope)),
+    ]
+  }
+  complete_result(server, list.flatten([fields, cache_fields]), era)
 }
 
 fn reply_ok(id: jsonrpc.Id, result: Json) -> Outcome {

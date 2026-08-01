@@ -5,6 +5,12 @@ for building MCP servers in Gleam, targeting the very recent **2026-07-28**
 spec revision (stateless protocol, `server/discover`, header-validated
 Streamable HTTP).
 
+Servers are **dual-era**: clients that open with the older `initialize`
+handshake — which, today, is all of them — are served on the same endpoint
+under the revision they negotiate there, while modern clients get the full
+2026-07-28 treatment. `gleamcp.modern_only` refuses the older era once your
+clients have caught up.
+
 It leans into the BEAM: MCP Tasks are real processes under a real OTP
 `simple_one_for_one` supervisor, and tool arguments are modelled once with
 `gleamcp/args` to get both the JSON Schema and a typed decoder — handlers

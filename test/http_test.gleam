@@ -6,6 +6,7 @@
 
 import gleam/bit_array
 import gleam/bytes_tree
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http
@@ -145,6 +146,11 @@ fn start_with(config: streamable_http.Config(Nil)) -> Int {
   serve(streamable_http.handle_with(server, _, config))
 }
 
+fn start_modern_only() -> Int {
+  let server = test_server() |> gleamcp.modern_only
+  serve(streamable_http.handle(server, _))
+}
+
 fn start_auth() -> Int {
   let server = auth_server()
   serve(fn(req) {
@@ -245,6 +251,36 @@ fn rpc(id: Int, method: String, params: String) -> String {
 
 fn echo_call(id: Int) -> String {
   rpc(id, "tools/call", "\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"},")
+}
+
+/// A legacy request body: no `_meta` at all. `params` is a complete list of
+/// JSON fields with no trailing comma.
+fn legacy_rpc(id: Int, method: String, params: String) -> String {
+  "{\"jsonrpc\":\"2.0\",\"id\":"
+  <> int.to_string(id)
+  <> ",\"method\":\""
+  <> method
+  <> "\",\"params\":{"
+  <> params
+  <> "}}"
+}
+
+/// The legacy opening handshake, as every shipping client still sends it.
+fn initialize_body(id: Int, version: String) -> String {
+  legacy_rpc(
+    id,
+    "initialize",
+    "\"protocolVersion\":\""
+      <> version
+      <> "\",\"capabilities\":{},"
+      <> "\"clientInfo\":{\"name\":\"claude-code\",\"version\":\"1.0.0\"}",
+  )
+}
+
+/// The one header a legacy client sends after `initialize` — and the only
+/// one it knows about.
+fn legacy_headers(version: String) -> List(#(String, String)) {
+  [#("mcp-protocol-version", version)]
 }
 
 // --- Response decoding helpers ---------------------------------------------
@@ -789,6 +825,168 @@ pub fn non_rpc_json_test() {
   let resp = post(port, valid_headers("tools/list"), "{\"jsonrpc\":\"2.0\"}")
   assert resp.status == 400
   assert error_code(resp) == -32_600
+}
+
+// --- Legacy clients over HTTP (dual-era) -----------------------------------
+
+fn tool_names(resp: response.Response(String)) -> List(String) {
+  decode_body(
+    resp,
+    decode.at(
+      ["result", "tools"],
+      decode.list(decode.at(["name"], decode.string)),
+    ),
+  )
+}
+
+pub fn legacy_initialize_without_headers_test() {
+  // The opening handshake carries no MCP headers at all: the client has
+  // agreed no version yet, and its era predates these headers entirely.
+  let port = start_default()
+  let resp = post(port, [], initialize_body(0, "2025-06-18"))
+  assert resp.status == 200
+  let version =
+    decode_body(resp, decode.at(["result", "protocolVersion"], decode.string))
+  assert version == "2025-06-18"
+}
+
+pub fn legacy_initialized_notification_test() {
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      legacy_headers("2025-06-18"),
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    )
+  assert resp.status == 202
+}
+
+pub fn legacy_tools_list_without_method_header_test() {
+  // After initialize a legacy client sends MCP-Protocol-Version, but has
+  // never heard of Mcp-Method: the modern header checks must not apply.
+  let port = start_default()
+  let resp =
+    post(port, legacy_headers("2025-06-18"), legacy_rpc(1, "tools/list", ""))
+  assert resp.status == 200
+  assert tool_names(resp) == ["echo"]
+}
+
+pub fn legacy_tools_call_without_name_header_test() {
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      legacy_headers("2025-06-18"),
+      legacy_rpc(
+        1,
+        "tools/call",
+        "\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}",
+      ),
+    )
+  assert resp.status == 200
+  assert first_text(resp, ["result", "content"]) == "echo: hi"
+}
+
+pub fn legacy_request_without_version_header_test() {
+  // Revisions before 2025-06-18 did not require the header either.
+  let port = start_default()
+  let resp = post(port, [], legacy_rpc(1, "tools/list", ""))
+  assert resp.status == 200
+  assert tool_names(resp) == ["echo"]
+}
+
+pub fn legacy_ping_test() {
+  let port = start_default()
+  let resp = post(port, legacy_headers("2025-06-18"), legacy_rpc(1, "ping", ""))
+  assert resp.status == 200
+}
+
+pub fn legacy_unknown_method_is_200_test() {
+  // 404 tells a modern client it reached a modern server; to a legacy one
+  // it reads as a session that no longer exists, so it must stay 200.
+  let port = start_default()
+  let resp =
+    post(port, legacy_headers("2025-06-18"), legacy_rpc(1, "nope/nothing", ""))
+  assert resp.status == 200
+  assert error_code(resp) == -32_601
+}
+
+pub fn legacy_full_handshake_sequence_test() {
+  // The whole opening sequence a shipping client performs, in order,
+  // against one server: initialize, initialized, then real work.
+  let port = start_default()
+  let init = post(port, [], initialize_body(0, "2025-06-18"))
+  assert init.status == 200
+  let capabilities =
+    decode_body(
+      init,
+      decode.at(
+        ["result", "capabilities"],
+        decode.dict(decode.string, decode.dynamic),
+      ),
+    )
+  assert list.sort(dict.keys(capabilities), string.compare)
+    == ["prompts", "resources", "tools"]
+
+  let ack =
+    post(
+      port,
+      legacy_headers("2025-06-18"),
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    )
+  assert ack.status == 202
+
+  let listed =
+    post(port, legacy_headers("2025-06-18"), legacy_rpc(1, "tools/list", ""))
+  assert listed.status == 200
+  assert tool_names(listed) == ["echo"]
+
+  let called =
+    post(
+      port,
+      legacy_headers("2025-06-18"),
+      legacy_rpc(
+        2,
+        "tools/call",
+        "\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}",
+      ),
+    )
+  assert called.status == 200
+  assert first_text(called, ["result", "content"]) == "echo: hi"
+}
+
+pub fn modern_client_is_unaffected_by_legacy_support_test() {
+  // The modern path still validates every header, on the same endpoint.
+  let port = start_default()
+  assert post(port, named_headers("tools/call", "echo"), echo_call(1)).status
+    == 200
+  assert post(port, valid_headers("tools/call"), echo_call(1)).status == 400
+}
+
+// --- modern_only: refusing the legacy era ----------------------------------
+
+pub fn modern_only_rejects_legacy_initialize_test() {
+  let port = start_modern_only()
+  let resp = post(port, [], initialize_body(0, "2025-06-18"))
+  assert resp.status == 400
+  assert error_code(resp) == -32_022
+}
+
+pub fn modern_only_error_names_supported_versions_test() {
+  // A legacy client cannot fall forward, so this message is the only
+  // diagnostic a human ever sees: it must name the versions on offer.
+  let port = start_modern_only()
+  let resp = post(port, [], initialize_body(0, "2025-06-18"))
+  let message =
+    decode_body(resp, decode.at(["error", "message"], decode.string))
+  assert string.contains(message, "2026-07-28")
+}
+
+pub fn modern_only_still_serves_modern_test() {
+  let port = start_modern_only()
+  let resp = post(port, named_headers("tools/call", "echo"), echo_call(1))
+  assert resp.status == 200
+  assert first_text(resp, ["result", "content"]) == "echo: hi"
 }
 
 // --- Origin policy ---------------------------------------------------------
