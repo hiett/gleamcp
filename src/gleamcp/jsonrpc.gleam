@@ -25,6 +25,15 @@ pub type Message {
   Notification(method: String, params: Dynamic)
 }
 
+/// A decoded request body. `Batch` is a JSON-RPC batch — an array of
+/// messages in one body, answered with an array of responses — which only
+/// the 2025-03-26 revision defines; 2025-06-18 removed it and no revision
+/// before it required one.
+pub type Body {
+  Single(Message)
+  Batch(List(Message))
+}
+
 /// A JSON-RPC error object.
 pub type RpcError {
   RpcError(code: Int, message: String, data: Option(Json))
@@ -123,6 +132,15 @@ pub fn legacy_not_supported(supported: List(String)) -> RpcError {
   )
 }
 
+/// The error returned for a JSON-RPC batch this server will not answer.
+/// Batching is defined by the 2025-03-26 revision alone: 2025-06-18
+/// removed it, and no revision before it required one.
+pub fn batching_not_supported() -> RpcError {
+  invalid_request(
+    "JSON-RPC batching is defined only by protocol revision 2025-03-26",
+  )
+}
+
 fn id_decoder() -> decode.Decoder(Id) {
   decode.one_of(decode.int |> decode.map(IntId), or: [
     decode.string |> decode.map(StringId),
@@ -159,12 +177,39 @@ fn message_decoder() -> decode.Decoder(Message) {
   }
 }
 
-/// Decode a single JSON-RPC message from its wire form.
+/// Decode a single JSON-RPC message from its wire form. A batch is not a
+/// message: use `decode_body` to accept one.
 pub fn decode_message(text: String) -> Result(Message, RpcError) {
   case json.parse(text, message_decoder()) {
     Ok(message) -> Ok(message)
     Error(json.UnableToDecode(_)) ->
       Error(invalid_request("Not a valid JSON-RPC request or notification"))
+    Error(_) -> Error(parse_error())
+  }
+}
+
+fn body_decoder() -> decode.Decoder(Body) {
+  // A message first: it is the overwhelmingly common shape, and when the
+  // body is neither, its decode errors are the ones worth reporting.
+  decode.one_of(message_decoder() |> decode.map(Single), or: [
+    decode.list(message_decoder()) |> decode.map(Batch),
+  ])
+}
+
+/// Decode a request body: one JSON-RPC message, or a 2025-03-26 batch of
+/// them. Whether a batch is actually served is the server's decision —
+/// see `gleamcp.handle_batch`.
+pub fn decode_body(text: String) -> Result(Body, RpcError) {
+  case json.parse(text, body_decoder()) {
+    // JSON-RPC gives an empty batch no meaning: there is nothing to answer
+    // and no id to answer it against.
+    Ok(Batch([])) ->
+      Error(invalid_request("A JSON-RPC batch must not be empty"))
+    Ok(body) -> Ok(body)
+    Error(json.UnableToDecode(_)) ->
+      Error(invalid_request(
+        "Not a valid JSON-RPC request, notification, or batch",
+      ))
     Error(_) -> Error(parse_error())
   }
 }

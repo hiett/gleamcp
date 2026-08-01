@@ -212,10 +212,61 @@ pub fn decode_non_string_method_test() {
 
 pub fn decode_top_level_array_test() {
   // No batching in 2026-07-28: an array is not a valid message shape.
+  // `decode_body` is the entry point that accepts one.
   let assert Error(error) =
     jsonrpc.decode_message(
       "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]",
     )
+  assert error.code == -32_600
+}
+
+// --- decode_body: one message or a batch -----------------------------------
+
+pub fn decode_body_single_test() {
+  let assert Ok(jsonrpc.Single(jsonrpc.Request(_, method, _))) =
+    jsonrpc.decode_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+  assert method == "ping"
+}
+
+pub fn decode_body_single_notification_test() {
+  let assert Ok(jsonrpc.Single(jsonrpc.Notification(method, _))) =
+    jsonrpc.decode_body("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}")
+  assert method == "notifications/x"
+}
+
+pub fn decode_body_batch_test() {
+  let assert Ok(jsonrpc.Batch([first, second])) =
+    jsonrpc.decode_body(
+      "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},"
+      <> "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/x\"}]",
+    )
+  let assert jsonrpc.Request(jsonrpc.IntId(1), "ping", _) = first
+  let assert jsonrpc.Notification("notifications/x", _) = second
+}
+
+pub fn decode_body_single_member_batch_test() {
+  let assert Ok(jsonrpc.Batch([_])) =
+    jsonrpc.decode_body("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]")
+}
+
+pub fn decode_body_empty_batch_test() {
+  let assert Error(error) = jsonrpc.decode_body("[]")
+  assert error.code == -32_600
+}
+
+pub fn decode_body_batch_invalid_member_test() {
+  let assert Error(error) =
+    jsonrpc.decode_body("[{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}]")
+  assert error.code == -32_600
+}
+
+pub fn decode_body_parse_error_test() {
+  let assert Error(error) = jsonrpc.decode_body("{ not json")
+  assert error.code == -32_700
+}
+
+pub fn decode_body_non_rpc_object_test() {
+  let assert Error(error) = jsonrpc.decode_body("{\"jsonrpc\":\"2.0\"}")
   assert error.code == -32_600
 }
 

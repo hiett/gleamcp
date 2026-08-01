@@ -7,7 +7,8 @@
 //// The endpoint is dual-era. A request whose body declares no protocol
 //// version comes from a client that opens with the legacy `initialize`
 //// handshake, which predates these headers; it is passed through to the
-//// server unvalidated and answered under legacy semantics. See
+//// server unvalidated and answered under legacy semantics, as is a
+//// JSON-RPC batch, which only the 2025-03-26 revision defines. See
 //// `gleamcp.legacy_versions`, and `gleamcp.modern_only` to refuse them.
 ////
 //// Built on `gleam/http` alone: `handle` turns a `Request(String)` into a
@@ -171,20 +172,37 @@ fn post_outcome(
   req: Request(String),
   data: ctx,
 ) -> Result(Handled, Rejection) {
-  use message <- result.try(
-    jsonrpc.decode_message(req.body)
+  use body <- result.try(
+    jsonrpc.decode_body(req.body)
     |> result.map_error(fn(error) { #(400, None, error) }),
   )
-  use Nil <- result.try(case message {
-    jsonrpc.Notification(_, _) -> Ok(Nil)
-    jsonrpc.Request(id, _, _) ->
-      validate_headers(req, message)
-      |> result.map_error(fn(error) { #(400, Some(id), error) })
-  })
-  Ok(Handled(
-    outcome: gleamcp.handle(server, message, data, drop_notification),
-    legacy: is_legacy(message),
-  ))
+  case body {
+    jsonrpc.Single(message) -> {
+      use Nil <- result.try(case message {
+        jsonrpc.Notification(_, _) -> Ok(Nil)
+        jsonrpc.Request(id, _, _) ->
+          validate_headers(req, message)
+          |> result.map_error(fn(error) { #(400, Some(id), error) })
+      })
+      Ok(Handled(
+        outcome: gleamcp.handle(server, message, data, drop_notification),
+        legacy: is_legacy(message),
+      ))
+    }
+    // Only the 2025-03-26 revision has batches, and it sends none of the
+    // modern headers; the server rejects the batch if it is not one it
+    // will answer. There is no single id to hang a rejection on either
+    // way, so any error here belongs to the body as a whole.
+    jsonrpc.Batch(messages) -> {
+      use Nil <- result.try(
+        allow_legacy(req) |> result.map_error(fn(error) { #(400, None, error) }),
+      )
+      Ok(Handled(
+        outcome: gleamcp.handle_batch(server, messages, data, drop_notification),
+        legacy: True,
+      ))
+    }
+  }
 }
 
 /// Whether a message came from a legacy client: a request whose body

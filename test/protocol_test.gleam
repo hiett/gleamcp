@@ -7,6 +7,7 @@
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -45,7 +46,14 @@ fn req_no_meta(method: String) -> String {
 /// A legacy request body: no `_meta`, and `params` given as a complete
 /// list of JSON fields (no trailing comma).
 fn legacy_req(method: String, params: String) -> String {
-  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\""
+  legacy_req_id(1, method, params)
+}
+
+/// `legacy_req` with an explicit id, for batches.
+fn legacy_req_id(id: Int, method: String, params: String) -> String {
+  "{\"jsonrpc\":\"2.0\",\"id\":"
+  <> int.to_string(id)
+  <> ",\"method\":\""
   <> method
   <> "\",\"params\":{"
   <> params
@@ -753,6 +761,206 @@ pub fn legacy_progress_token_still_honoured_test() {
       decode.at(["params", "progressToken"], decode.string),
     )
   assert token == "tok-1"
+}
+
+// --- JSON-RPC batching (2025-03-26) ----------------------------------------
+//
+// Exactly one revision requires it: 2025-03-26 says implementations "MUST
+// support receiving JSON-RPC batches". 2025-06-18 removed batching, and no
+// revision before 2025-03-26 asked for it — so a batch is legacy traffic
+// by construction, and is refused anywhere else.
+
+fn batch(members: List(String)) -> String {
+  "[" <> string.join(members, ",") <> "]"
+}
+
+/// The ids of the responses in a batch reply, in order.
+fn batch_ids(response: json.Json) -> List(Int) {
+  decode_response(response, decode.list(decode.at(["id"], decode.int)))
+}
+
+pub fn batch_answers_every_request_test() {
+  let response =
+    request(
+      full_server(),
+      batch([
+        legacy_req_id(1, "tools/list", ""),
+        legacy_req_id(2, "prompts/list", ""),
+      ]),
+    )
+  assert batch_ids(response) == [1, 2]
+}
+
+pub fn batch_preserves_order_test() {
+  // Responses come back positionally, so a client matching by index
+  // rather than by id still lines them up.
+  let response =
+    request(
+      full_server(),
+      batch([
+        legacy_req_id(9, "prompts/list", ""),
+        legacy_req_id(4, "tools/list", ""),
+      ]),
+    )
+  assert batch_ids(response) == [9, 4]
+}
+
+pub fn batch_single_member_test() {
+  // A one-element array is still a batch, and still answered with one.
+  let response =
+    request(full_server(), batch([legacy_req_id(1, "tools/list", "")]))
+  assert batch_ids(response) == [1]
+}
+
+pub fn batch_omits_notification_responses_test() {
+  // A notification is answered with nothing, so it takes no slot in the
+  // array: the reply is shorter than the request.
+  let response =
+    request(
+      full_server(),
+      batch([
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        legacy_req_id(7, "tools/list", ""),
+      ]),
+    )
+  assert batch_ids(response) == [7]
+}
+
+pub fn batch_of_only_notifications_is_accepted_test() {
+  // Nothing in the batch calls for a response, so there is no body to
+  // send — which the HTTP transport turns into a 202.
+  let outcome =
+    gleamcp.handle_message(
+      full_server(),
+      batch([
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}",
+      ]),
+      Nil,
+      fn(_) { Nil },
+    )
+  assert outcome == gleamcp.Accepted
+}
+
+pub fn batch_members_are_served_as_legacy_test() {
+  // Everything in a batch is 2025-03-26 traffic, so no member is given
+  // the 2026-07-28 result envelope.
+  let response =
+    request(full_server(), batch([legacy_req_id(1, "tools/list", "")]))
+  let types =
+    decode_response(
+      response,
+      decode.list(
+        decode.at(["result"], {
+          use value <- decode.optional_field(
+            "resultType",
+            "absent",
+            decode.string,
+          )
+          decode.success(value)
+        }),
+      ),
+    )
+  assert types == ["absent"]
+}
+
+pub fn batch_tool_calls_test() {
+  let response =
+    request(
+      full_server(),
+      batch([
+        legacy_req_id(
+          1,
+          "tools/call",
+          "\"name\":\"echo\",\"arguments\":{\"text\":\"a\"}",
+        ),
+        legacy_req_id(
+          2,
+          "tools/call",
+          "\"name\":\"echo\",\"arguments\":{\"text\":\"b\"}",
+        ),
+      ]),
+    )
+  let texts =
+    decode_response(
+      response,
+      decode.list(decode.at(
+        ["result", "content"],
+        decode.list(decode.at(["text"], decode.string)),
+      )),
+    )
+  assert texts == [["echo: a"], ["echo: b"]]
+}
+
+pub fn batch_mixes_errors_and_results_test() {
+  // A failing member does not fail the batch: its error rides in the
+  // array alongside the others' results.
+  let response =
+    request(
+      full_server(),
+      batch([
+        legacy_req_id(1, "tools/list", ""),
+        legacy_req_id(2, "nope/nothing", ""),
+      ]),
+    )
+  let codes =
+    decode_response(
+      response,
+      decode.list({
+        use code <- decode.optional_field(
+          "error",
+          0,
+          decode.at(["code"], decode.int),
+        )
+        decode.success(code)
+      }),
+    )
+  assert codes == [0, -32_601]
+}
+
+pub fn batch_initialize_test() {
+  // A client may open inside a batch; the handshake is answered normally.
+  let response =
+    request(
+      full_server(),
+      batch([
+        legacy_req_id(1, "initialize", "\"protocolVersion\":\"2025-03-26\""),
+      ]),
+    )
+  let versions =
+    decode_response(
+      response,
+      decode.list(decode.at(["result", "protocolVersion"], decode.string)),
+    )
+  assert versions == ["2025-03-26"]
+}
+
+pub fn empty_batch_is_invalid_request_test() {
+  // JSON-RPC gives an empty array no meaning, and there is no id to
+  // answer it against.
+  assert request_error(full_server(), "[]") == -32_600
+}
+
+pub fn batch_malformed_member_is_invalid_request_test() {
+  let body = "[{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"tools/list\"}]"
+  assert request_error(full_server(), body) == -32_600
+}
+
+pub fn batch_with_modern_member_is_rejected_test() {
+  assert request_error(full_server(), batch([req("tools/list", "")])) == -32_600
+}
+
+pub fn batch_with_one_modern_member_rejects_all_test() {
+  // One modern member puts the whole array outside any revision that
+  // allows a batch, so none of it is served.
+  let body =
+    batch([legacy_req_id(1, "tools/list", ""), req("prompts/list", "")])
+  assert request_error(full_server(), body) == -32_600
+}
+
+pub fn modern_only_rejects_batch_test() {
+  let body = batch([legacy_req_id(1, "tools/list", "")])
+  assert request_error(modern_only_server(), body) == -32_600
 }
 
 // --- modern_only: refusing the legacy era ----------------------------------
@@ -1636,11 +1844,12 @@ pub fn invalid_json_parse_error_test() {
 }
 
 pub fn array_body_invalid_request_test() {
-  // 2026-07-28 has no batching: an array is not a valid message.
+  // 2026-07-28 has no batching, so an array of modern requests is not a
+  // valid body. Legacy batches are a different matter — see below.
   let assert gleamcp.Reply(_, Some(-32_600)) =
     gleamcp.handle_message(
       full_server(),
-      "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}]",
+      "[" <> req("tools/list", "") <> "]",
       Nil,
       fn(_) { Nil },
     )

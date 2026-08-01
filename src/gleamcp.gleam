@@ -69,6 +69,9 @@ const newest_legacy_version = "2025-11-25"
 /// blocks — are common to all of these revisions, so a legacy client is
 /// answered with the one it asked for; a client asking for anything else
 /// is offered `newest_legacy_version`, as legacy negotiation requires.
+///
+/// One of them asks for more than a wire shape: 2025-03-26 requires
+/// servers to accept JSON-RPC batches, which `handle_batch` does.
 pub const legacy_versions = [
   newest_legacy_version, "2025-06-18", "2025-03-26", "2024-11-05",
 ]
@@ -312,9 +315,10 @@ pub fn handle_message(
   data data: ctx,
   notify notify: fn(Json) -> Nil,
 ) -> Outcome {
-  case jsonrpc.decode_message(message) {
+  case jsonrpc.decode_body(message) {
     Error(error) -> Reply(jsonrpc.error_response(None, error), Some(error.code))
-    Ok(message) -> handle(server, message, data, notify)
+    Ok(jsonrpc.Single(message)) -> handle(server, message, data, notify)
+    Ok(jsonrpc.Batch(messages)) -> handle_batch(server, messages, data, notify)
   }
 }
 
@@ -332,6 +336,57 @@ pub fn handle(
     jsonrpc.Request(id, method, params) ->
       handle_request(server, id, method, params, data, notify)
   }
+}
+
+/// Handle an already-decoded JSON-RPC batch: an array of messages in one
+/// body, which the 2025-03-26 revision requires servers to accept. Each
+/// member is dispatched in order and the responses are returned as one
+/// array; notifications contribute nothing, so a batch of only
+/// notifications is `Accepted`.
+///
+/// Batching exists in no other revision, so a batch is answered only when
+/// this server serves the legacy era and no member declares a modern
+/// protocol version. A stateless server cannot tell which legacy revision
+/// a client negotiated, so batches from any of them are accepted — later
+/// legacy clients simply never send one.
+pub fn handle_batch(
+  server: Server(ctx),
+  messages: List(jsonrpc.Message),
+  data data: ctx,
+  notify notify: fn(Json) -> Nil,
+) -> Outcome {
+  case batchable(server, messages) {
+    False ->
+      Reply(
+        jsonrpc.error_response(None, jsonrpc.batching_not_supported()),
+        Some(jsonrpc.invalid_request_code),
+      )
+    True -> {
+      let replies =
+        list.filter_map(messages, fn(message) {
+          case handle(server, message, data, notify) {
+            Reply(json, _) -> Ok(json)
+            Accepted -> Error(Nil)
+          }
+        })
+      case replies {
+        // Nothing in the batch called for a response.
+        [] -> Accepted
+        _ -> Reply(json.preprocessed_array(replies), None)
+      }
+    }
+  }
+}
+
+fn batchable(server: Server(ctx), messages: List(jsonrpc.Message)) -> Bool {
+  server.serve_legacy
+  && list.all(messages, fn(message) {
+    case message {
+      jsonrpc.Notification(_, _) -> True
+      jsonrpc.Request(_, _, params) ->
+        context.meta_from_params(params).protocol_version == None
+    }
+  })
 }
 
 fn handle_request(

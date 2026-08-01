@@ -963,6 +963,103 @@ pub fn modern_client_is_unaffected_by_legacy_support_test() {
   assert post(port, valid_headers("tools/call"), echo_call(1)).status == 400
 }
 
+// --- JSON-RPC batching over HTTP (2025-03-26) ------------------------------
+
+fn batch(members: List(String)) -> String {
+  "[" <> string.join(members, ",") <> "]"
+}
+
+fn response_ids(resp: response.Response(String)) -> List(Int) {
+  decode_body(resp, decode.list(decode.at(["id"], decode.int)))
+}
+
+pub fn batch_over_http_test() {
+  // 2025-03-26 requires servers to accept batches, and its clients send
+  // none of the modern headers.
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      [],
+      batch([legacy_rpc(1, "tools/list", ""), legacy_rpc(2, "prompts/list", "")]),
+    )
+  assert resp.status == 200
+  assert response.get_header(resp, "content-type") == Ok("application/json")
+  assert response_ids(resp) == [1, 2]
+}
+
+pub fn batch_with_legacy_version_header_test() {
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      legacy_headers("2025-03-26"),
+      batch([legacy_rpc(1, "tools/list", "")]),
+    )
+  assert resp.status == 200
+  assert response_ids(resp) == [1]
+}
+
+pub fn batch_of_only_notifications_is_202_test() {
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      [],
+      batch([
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}",
+      ]),
+    )
+  assert resp.status == 202
+  assert resp.body == ""
+}
+
+pub fn batch_member_error_stays_http_200_test() {
+  // Per-member errors ride inside the array; only a body the server will
+  // not answer at all is a 4xx.
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      [],
+      batch([
+        legacy_rpc(1, "tools/list", ""),
+        legacy_rpc(2, "nope/nothing", ""),
+      ]),
+    )
+  assert resp.status == 200
+  assert response_ids(resp) == [1, 2]
+}
+
+pub fn batch_with_modern_version_header_is_400_test() {
+  // A modern MCP-Protocol-Version header on an array: whatever the body
+  // looks like, the caller is not a 2025-03-26 client.
+  let port = start_default()
+  let resp =
+    post(
+      port,
+      [#("mcp-protocol-version", "2026-07-28")],
+      batch([legacy_rpc(1, "tools/list", "")]),
+    )
+  assert resp.status == 400
+  assert error_code(resp) == -32_020
+}
+
+pub fn empty_batch_over_http_is_400_test() {
+  let port = start_default()
+  let resp = post(port, [], "[]")
+  assert resp.status == 400
+  assert error_code(resp) == -32_600
+}
+
+pub fn modern_only_rejects_batch_test() {
+  let port = start_modern_only()
+  let resp = post(port, [], batch([legacy_rpc(1, "tools/list", "")]))
+  assert resp.status == 400
+  assert error_code(resp) == -32_600
+}
+
 // --- modern_only: refusing the legacy era ----------------------------------
 
 pub fn modern_only_rejects_legacy_initialize_test() {
